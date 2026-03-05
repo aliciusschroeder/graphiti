@@ -1034,6 +1034,202 @@ class Graphiti:
                 span.record_exception(e)
                 raise e
 
+    async def add_episode_from_extracted_data(
+        self,
+        name: str,
+        episode_body: str,
+        source_description: str,
+        reference_time: datetime,
+        entity_nodes: list[EntityNode],
+        entity_edges: list[EntityEdge],
+        source: EpisodeType = EpisodeType.message,
+        group_id: str | None = None,
+        uuid: str | None = None,
+        update_communities: bool = False,
+        saga: str | SagaNode | None = None,
+        saga_previous_episode_uuid: str | None = None,
+    ) -> AddEpisodeResults:
+        """
+        Add an episode with pre-extracted nodes and edges, skipping LLM extraction entirely.
+
+        Use this method when you have structured, deterministic data and want to bypass
+        the LLM-based extraction, resolution, and deduplication pipeline. Graphiti will
+        still handle episode management, episodic edge creation, embedding generation,
+        temporal tracking, saga association, and persistence.
+
+        Parameters
+        ----------
+        name : str
+            The name of the episode.
+        episode_body : str
+            The content of the episode.
+        source_description : str
+            A description of the episode's source.
+        reference_time : datetime
+            The reference time for the episode.
+        entity_nodes : list[EntityNode]
+            Pre-extracted entity nodes to persist. UUIDs on these nodes must be set and
+            consistent with the source/target UUIDs on entity_edges.
+        entity_edges : list[EntityEdge]
+            Pre-extracted entity edges to persist. source_node_uuid and target_node_uuid
+            must reference UUIDs in entity_nodes or nodes already in the graph.
+        source : EpisodeType, optional
+            The type of the episode. Defaults to EpisodeType.message.
+        group_id : str | None
+            An id for the graph partition the episode is a part of.
+        uuid : str | None
+            Optional uuid of the episode.
+        update_communities : bool
+            Optional. Whether to update communities with new node information.
+        saga : str | SagaNode | None
+            Optional. Either a saga name (str) or a SagaNode object to associate this
+            episode with.
+        saga_previous_episode_uuid : str | None
+            Optional. UUID of the previous episode in the saga.
+
+        Returns
+        -------
+        AddEpisodeResults
+        """
+        start = time()
+        now = utc_now()
+
+        if group_id is None:
+            group_id = get_default_group_id(self.driver.provider)
+        else:
+            validate_group_id(group_id)
+            if group_id != self.driver._database:
+                self.driver = self.driver.clone(database=group_id)
+                self.clients.driver = self.driver
+
+        with self.tracer.start_span('add_episode_from_extracted_data') as span:
+            try:
+                episode = (
+                    await EpisodicNode.get_by_uuid(self.driver, uuid)
+                    if uuid is not None
+                    else EpisodicNode(
+                        name=name,
+                        group_id=group_id,
+                        labels=[],
+                        source=source,
+                        content=episode_body,
+                        source_description=source_description,
+                        created_at=now,
+                        valid_at=reference_time,
+                    )
+                )
+
+                if not self.store_raw_episode_content:
+                    episode.content = ''
+
+                entity_edges_with_episodes = []
+                for edge in entity_edges:
+                    if episode.uuid not in edge.episodes:
+                        edge.episodes = [*edge.episodes, episode.uuid]
+                    entity_edges_with_episodes.append(edge)
+
+                episode.entity_edges = [edge.uuid for edge in entity_edges_with_episodes]
+
+                episodic_edges = build_episodic_edges(entity_nodes, episode.uuid, now)
+
+                await add_nodes_and_edges_bulk(
+                    self.driver,
+                    [episode],
+                    episodic_edges,
+                    entity_nodes,
+                    entity_edges_with_episodes,
+                    self.embedder,
+                )
+
+                # Handle saga association
+                if saga is not None:
+                    if isinstance(saga, str):
+                        saga_node = await self._get_or_create_saga(saga, group_id, now)
+                    else:
+                        saga_node = saga
+
+                    previous_episode_uuid: str | None = saga_previous_episode_uuid
+                    if previous_episode_uuid is None:
+                        previous_episode_records, _, _ = await self.driver.execute_query(
+                            """
+                            MATCH (s:Saga {uuid: $saga_uuid})-[:HAS_EPISODE]->(e:Episodic)
+                            WHERE e.uuid <> $current_episode_uuid
+                            RETURN e.uuid AS uuid
+                            ORDER BY e.valid_at DESC, e.created_at DESC
+                            LIMIT 1
+                            """,
+                            saga_uuid=saga_node.uuid,
+                            current_episode_uuid=episode.uuid,
+                            routing_='r',
+                        )
+                        if previous_episode_records:
+                            previous_episode_uuid = previous_episode_records[0]['uuid']
+
+                    if previous_episode_uuid is not None:
+                        next_episode_edge = NextEpisodeEdge(
+                            source_node_uuid=previous_episode_uuid,
+                            target_node_uuid=episode.uuid,
+                            group_id=group_id,
+                            created_at=now,
+                        )
+                        await next_episode_edge.save(self.driver)
+
+                    has_episode_edge = HasEpisodeEdge(
+                        source_node_uuid=saga_node.uuid,
+                        target_node_uuid=episode.uuid,
+                        group_id=group_id,
+                        created_at=now,
+                    )
+                    await has_episode_edge.save(self.driver)
+
+                # Update communities if requested
+                communities = []
+                community_edges = []
+                if update_communities:
+                    communities, community_edges = await semaphore_gather(
+                        *[
+                            update_community(
+                                self.driver, self.llm_client, self.embedder, node
+                            )
+                            for node in entity_nodes
+                        ],
+                        max_coroutines=self.max_coroutines,
+                    )
+
+                end = time()
+
+                span.add_attributes(
+                    {
+                        'episode.uuid': episode.uuid,
+                        'episode.source': source.value,
+                        'episode.reference_time': reference_time.isoformat(),
+                        'group_id': group_id,
+                        'node.count': len(entity_nodes),
+                        'edge.count': len(entity_edges_with_episodes),
+                        'update_communities': update_communities,
+                        'communities.count': len(communities) if update_communities else 0,
+                        'duration_ms': (end - start) * 1000,
+                    }
+                )
+
+                logger.info(
+                    f'Completed add_episode_from_extracted_data in {(end - start) * 1000} ms'
+                )
+
+                return AddEpisodeResults(
+                    episode=episode,
+                    episodic_edges=episodic_edges,
+                    nodes=entity_nodes,
+                    edges=entity_edges_with_episodes,
+                    communities=communities,
+                    community_edges=community_edges,
+                )
+
+            except Exception as e:
+                span.set_status('error', str(e))
+                span.record_exception(e)
+                raise e
+
     async def add_episode_bulk(
         self,
         bulk_episodes: list[RawEpisode],
